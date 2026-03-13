@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+pydantic-settings
+SQLAlchemy>=2.0
+psycopg2-binary
+alembic
+celery
+redis
+aiohttp
+
+# tests (optional)
+pytest
+httpx
+
