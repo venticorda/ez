@@ -76,6 +76,7 @@ docker compose exec web alembic upgrade head
 - `DATABASE_URL` (например `postgresql+psycopg2://user:pass@localhost:5432/deribit`)
 - `CELERY_BROKER_URL` (например `redis://localhost:6379/0`)
 - `CELERY_RESULT_BACKEND` (например `redis://localhost:6379/1`)
+- `DERIBIT_TICKERS` (опционально, список индексов через запятую; по умолчанию `btc_usd,eth_usd`)
 
 Команды (в разных терминалах):
 
@@ -113,9 +114,14 @@ PYTHONPATH=. pytest
 
 Все методы — **GET**, и у каждого обязателен query-параметр `ticker`.
 
-- `GET /prices/all?ticker=btc_usd`
-- `GET /prices/last?ticker=btc_usd`
-- `GET /prices/by-date?ticker=btc_usd&from_ts=1700000000&to_ts=1700003600`
+- `GET /prices/all?ticker=btc_usd` — все записи по тикеру (пагинация: `limit`, `offset`).
+- `GET /prices/last?ticker=btc_usd` — последняя запись по тикеру.
+- `GET /prices/by-date?ticker=btc_usd&from_ts=1700000000&to_ts=1700003600` — записи по тикеру в диапазоне `ts` (пагинация: `limit`, `offset`).
+
+Параметры пагинации:
+
+- `limit` — количество записей (по умолчанию 100, максимум 1000).
+- `offset` — сколько записей пропустить (по умолчанию 0).
 
 Примеры вызовов:
 
@@ -128,6 +134,9 @@ curl "http://localhost:8000/prices/last?ticker=btc_usd"
 
 # цены BTC за интервал по UNIX-времени (секунды)
 curl "http://localhost:8000/prices/by-date?ticker=btc_usd&from_ts=1773437000&to_ts=1773438000"
+
+# пагинация: 50 записей, начиная со 100-й
+curl "http://localhost:8000/prices/all?ticker=btc_usd&limit=50&offset=100"
 ```
 
 ### Структура проекта
@@ -148,15 +157,15 @@ curl "http://localhost:8000/prices/by-date?ticker=btc_usd&from_ts=1773437000&to_
 ### Как это работает
 
 - Celery Beat каждые 60 секунд запускает задачу `collect_index_prices`.
-- Задача через `DeribitClient` опрашивает Deribit по индексам `btc_usd` и `eth_usd` и получает текущее `index_price`.
+- Задача через `DeribitClient` опрашивает Deribit по индексам из `DERIBIT_TICKERS` (по умолчанию `btc_usd` и `eth_usd`) и получает текущее `index_price`. Запросы по всем тикерам выполняются параллельно (`asyncio.gather`).
 - Для каждой валюты создаётся запись в таблице `prices` с полями:
   - `ticker` (например, `btc_usd`),
   - `price` (значение index price),
   - `ts` (UNIX timestamp в секундах на момент запроса).
 - FastAPI-эндпойнты читают эти данные из Postgres:
-  - `/prices/all` — все записи по тикеру в хронологическом порядке.
+  - `/prices/all` — все записи по тикеру в хронологическом порядке (с пагинацией).
   - `/prices/last` — последняя запись по тикеру.
-  - `/prices/by-date` — выборка по тикеру и диапазону `ts`.
+  - `/prices/by-date` — выборка по тикеру и диапазону `ts` (с пагинацией).
 
 ### Alembic (миграции БД)
 
@@ -173,9 +182,13 @@ docker compose exec web alembic upgrade head
 
 ### Design decisions
 
-- **PostgreSQL + SQLAlchemy 2.0 (sync)**: простая и читаемая реализация; одинаковый подход для FastAPI и Celery.
-- **Celery + Beat**: периодическая задача раз в минуту без отдельного cron/daemon.
+- **PostgreSQL + SQLAlchemy 2.0 (sync)**: простая и читаемая реализация; одинаковый подход для FastAPI и Celery. Для объёма данных этого задания async-сессия не даёт выигрыша — при росте нагрузки перешли бы на `asyncpg`.
+- **Celery + Beat**: периодическая задача раз в минуту без отдельного cron/daemon; ретраи с backoff и мониторинг из коробки.
 - **Redis как broker**: самый простой брокер для локального/тестового запуска.
-- **aiohttp клиент Deribit**: асинхронные запросы к внешнему API; внутри Celery задачи используется `asyncio.run(...)`.
-- **Хранение времени**: UNIX timestamp (seconds) как `BIGINT` — напрямую соответствует требованию.
+- **aiohttp клиент Deribit**: асинхронные запросы к внешнему API с переиспользованием `ClientSession` (connection pooling); внутри Celery задачи используется `asyncio.run(...)`.
+- **Обработка ошибок Deribit**: отдельный `DeribitAPIError`; проверяется JSON-RPC `error`-пейлоад (Deribit может вернуть ошибку с HTTP 200), а не только HTTP-статус.
+- **Пагинация**: `limit`/`offset` на эндпойнтах со списками — данные копятся каждую минуту, без ограничения выборки ответ растёт неограниченно.
+- **Хранение времени**: UNIX timestamp (seconds) как `BIGINT` — напрямую соответствует требованию ТЗ и не зависит от таймзоны приложения.
+- **Индексы**: составной индекс `(ticker, ts)` покрывает все три запроса; отдельные индексы по `ticker` и `ts` оставлены как избыточные «на всякий случай» — при большой нагрузке их можно убрать.
+- **Тесты**: in-memory SQLite с общим соединением (`StaticPool`) — тесты не оставляют артефактов на диске и не зависят от текущего времени.
 

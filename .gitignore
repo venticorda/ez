@@ -10,6 +10,9 @@ env/
 
 *.log
 
+# Local test databases
+*.db
+
 # Docker
 .docker/
 
