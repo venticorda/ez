@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import List, Tuple
 
 import aiohttp
 from celery.utils.log import get_task_logger
@@ -17,15 +16,16 @@ from app.settings import settings
 logger = get_task_logger(__name__)
 
 
-async def _fetch_prices() -> List[Tuple[str, float]]:
+async def _fetch_prices() -> list[tuple[str, float]]:
     client = DeribitClient(settings.deribit_base_url)
     async with aiohttp.ClientSession() as session:
-        btc = await client.get_index_price("btc_usd", session=session)
-        eth = await client.get_index_price("eth_usd", session=session)
-    return [("btc_usd", btc), ("eth_usd", eth)]
+        prices = await asyncio.gather(
+            *[client.get_index_price(ticker, session=session) for ticker in settings.deribit_tickers]
+        )
+    return list(zip(settings.deribit_tickers, prices))
 
 
-def _save_prices(db: Session, ts: int, rows: List[Tuple[str, float]]) -> None:
+def _save_prices(db: Session, ts: int, rows: list[tuple[str, float]]) -> None:
     for ticker, price in rows:
         db.add(Price(ticker=ticker, price=price, ts=ts))
     db.commit()
@@ -42,9 +42,9 @@ def collect_index_prices() -> int:
 
     try:
         rows = asyncio.run(_fetch_prices())
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         logger.warning("Failed to fetch prices from Deribit, will retry: %s", exc)
-        raise exc
+        raise
 
     db = SessionLocal()
     try:
